@@ -1,0 +1,23 @@
+# Private source exports and legacy outputs
+/data/
+/results/
+
+# Generated patient report and spreadsheet outputs
+/bp_report.html
+/bp_report.knit.md
+*.xlsx
+*.xls
+
+# R and RStudio state
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+
+# Quarto build output
+.quarto/
+_site/
+
+# OS/editor files
+.DS_Store
+Thumbs.db

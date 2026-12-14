@@ -1,0 +1,675 @@
+---
+title: "Home Blood Pressure Report"
+subtitle: "For cardiology discussion and personal reference"
+format:
+  html:
+    toc: false
+    self-contained: true
+    page-layout: full
+    embed-resources: true
+engine: knitr
+params:
+  # Optional dates narrow the rolling 12-month window; older/newer dates are excluded.
+  report_start: null
+  report_end: null
+execute:
+  echo: false
+  warning: false
+  message: false
+header-includes:
+  - |
+    <style>
+    :root {
+      --bp-print-margin: 12mm;
+    }
+    body {
+      font-size: 10pt;
+    }
+    .quarto-title-block {
+      margin-bottom: 0.5rem;
+    }
+    table {
+      width: 100%;
+      font-size: 9pt;
+      table-layout: fixed;
+    }
+    th, td {
+      vertical-align: middle;
+      overflow-wrap: anywhere;
+    }
+    td:has(.target-value) {
+      background-color: #e2f0d9 !important;
+    }
+    .target-status-table tbody tr:nth-child(5) > * {
+      background-color: #c6efce !important;
+    }
+    .target-status-table tbody tr:nth-child(2) > *,
+    .target-status-table tbody tr:nth-child(4) > *,
+    .target-status-table tbody tr:nth-child(6) > *,
+    .target-status-table tbody tr:nth-child(8) > * {
+      background-color: #e2f0d9 !important;
+    }
+    h2 {
+      margin-top: 1rem;
+      break-after: avoid;
+    }
+    h3 {
+      break-after: avoid;
+    }
+    .target-value {
+      display: inline;
+    }
+    .print-button {
+      position: fixed;
+      top: 1rem;
+      right: 1rem;
+      z-index: 1000;
+    }
+    @media print {
+      @page {
+        size: A4 portrait;
+        margin: var(--bp-print-margin);
+      }
+      body {
+        font-size: 9pt;
+      }
+      .print-button {
+        display: none !important;
+      }
+      .title-block-header {
+        margin-top: 0;
+      }
+      table, figure, .cell-output-display {
+        break-inside: avoid;
+      }
+      a {
+        text-decoration: none;
+        color: inherit;
+      }
+    }
+    </style>
+    <button class="print-button btn btn-primary" type="button"
+            onclick="window.print()">Print report</button>
+---
+
+```{r}
+#| label: setup
+#| include: false
+
+library(data.table)
+library(ggplot2)
+
+normalize_header <- function(x) {
+  gsub("[^a-z]", "", tolower(trimws(x)))
+}
+
+clean_lines <- function(path) {
+  lines <- readLines(path, encoding = "UTF-8", warn = FALSE)
+  sub("^\ufeff", "", lines)
+}
+
+find_beurer_table <- function(lines) {
+  marker <- which(tolower(trimws(lines)) == "blood pressure")
+  if (!length(marker)) return(NA_integer_)
+  if (marker[1] >= length(lines)) return(NA_integer_)
+
+  for (i in seq.int(marker[1] + 1L, length(lines))) {
+    if (!grepl(";", lines[i], fixed = TRUE)) next
+    header <- data.table::fread(
+      text = lines[i], sep = ";", header = FALSE, quote = "\"",
+      encoding = "UTF-8", fill = TRUE, showProgress = FALSE
+    )
+    fields <- normalize_header(unlist(header, use.names = FALSE))
+    if (all(c("date", "time", "sys", "dia", "pulse") %in% fields) &&
+        any(c("ihb", "hsd") %in% fields)) {
+      return(i)
+    }
+  }
+  NA_integer_
+}
+
+# Search the requested data folder and select the newest supported Beurer
+# export by file modification time; unsupported CSV formats are skipped.
+files <- list.files(
+  "data", pattern = "\\.csv$", full.names = TRUE, ignore.case = TRUE
+)
+if (!length(files)) stop("No CSV export files were found in the data folder.")
+
+file_lines <- lapply(files, clean_lines)
+header_rows <- vapply(file_lines, find_beurer_table, integer(1))
+supported <- !is.na(header_rows)
+if (!any(supported)) {
+  stop("No supported Beurer CSV export with a Blood pressure table was found in data.")
+}
+
+files <- files[supported]
+file_lines <- file_lines[supported]
+header_rows <- header_rows[supported]
+mod_times <- file.info(files)$mtime
+selection_order <- order(mod_times, files, decreasing = TRUE)
+selected <- selection_order[1]
+source_file <- files[selected]
+source_lines <- file_lines[[selected]]
+header_row <- header_rows[selected]
+source_mtime <- file.info(source_file)$mtime
+
+parse_metadata <- function(lines) {
+  marker <- which(tolower(trimws(lines)) == "blood pressure")[1]
+  metadata_lines <- lines[seq_len(max(0L, marker - 1L))]
+  metadata <- list()
+
+  for (line in metadata_lines) {
+    if (!nzchar(trimws(line)) || !grepl(";", line, fixed = TRUE)) next
+    fields <- data.table::fread(
+      text = line, sep = ";", header = FALSE, quote = "\"", fill = TRUE,
+      encoding = "UTF-8", showProgress = FALSE
+    )
+    values <- trimws(as.character(unlist(fields, use.names = FALSE)))
+    values <- gsub('^"|"$', "", values)
+    if (length(values) >= 2L && nzchar(values[1]) && nzchar(values[2])) {
+      metadata[[values[1]]] <- values[2]
+    }
+  }
+
+  for (line in metadata_lines) {
+    match <- regexec(
+      "^\\s*(Gender|First name|Surname|Date of birth|Height)\\s+(.+?)\\s*$",
+      line, ignore.case = TRUE, perl = TRUE
+    )
+    parts <- regmatches(line, match)[[1]]
+    if (length(parts) == 3L) metadata[[parts[2]]] <- trimws(parts[3])
+  }
+
+  get_field <- function(keys) {
+    if (!length(metadata)) return(NA_character_)
+    normalized_keys <- normalize_header(keys)
+    normalized_names <- normalize_header(names(metadata))
+    found <- match(normalized_keys, normalized_names, nomatch = 0L)
+    found <- found[found > 0L]
+    if (!length(found)) return(NA_character_)
+    unname(metadata[[found[1]]])
+  }
+
+  list(
+    gender = get_field("Gender"),
+    first_name = get_field("First name"),
+    surname = get_field("Surname"),
+    date_of_birth = get_field(c("Date of birth", "Birthday")),
+    height = get_field("Height")
+  )
+}
+
+meta <- parse_metadata(source_lines)
+
+# The export may append pre-calculated summaries after the dated measurements.
+# Read only rows beginning with a dd/mm/yyyy date, leaving those summaries out.
+measurement_lines <- source_lines[seq.int(header_row + 1L, length(source_lines))]
+measurement_lines <- measurement_lines[
+  grepl('^\\s*"?[0-9]{1,2}/[0-9]{1,2}/[0-9]{4}"?\\s*;', measurement_lines)
+]
+if (!length(measurement_lines)) {
+  stop("The selected Beurer export contains no dated measurement rows.")
+}
+
+raw <- data.table::fread(
+  text = paste(c(source_lines[header_row], measurement_lines), collapse = "\n"),
+  sep = ";", header = TRUE, quote = "\"", encoding = "UTF-8", fill = TRUE,
+  na.strings = c("", "NA"), strip.white = TRUE, showProgress = FALSE
+)
+source_names <- names(raw)
+normalized_names <- normalize_header(source_names)
+column_index <- match(
+  c("date", "time", "sys", "dia", "pulse", "map", "ihb", "hsd"),
+  normalized_names
+)
+column_index[is.na(column_index)] <- 0L
+
+get_column <- function(index, default = NA_character_) {
+  if (index == 0L) rep(default, nrow(raw)) else as.character(raw[[index]])
+}
+
+date_text <- get_column(column_index[1])
+time_text <- get_column(column_index[2])
+parsed_date <- as.IDate(date_text, format = "%d/%m/%Y")
+datetime <- as.POSIXct(
+  paste(date_text, time_text), format = "%d/%m/%Y %H:%M", tz = ""
+)
+valid_datetime <- !is.na(parsed_date) & !is.na(datetime)
+if (!all(valid_datetime)) {
+  stop("The selected Beurer export has dated rows that could not be parsed as dd/mm/yyyy HH:MM.")
+}
+
+to_numeric <- function(x) {
+  x <- trimws(x)
+  x[!nzchar(x)] <- NA_character_
+  cleaned <- gsub("[^0-9,.-]", "", x)
+  cleaned <- gsub(",", ".", cleaned, fixed = TRUE)
+  suppressWarnings(as.numeric(cleaned))
+}
+
+readings <- data.table(
+  Date = parsed_date,
+  datetime = datetime,
+  Sys = to_numeric(get_column(column_index[3])),
+  Dia = to_numeric(get_column(column_index[4])),
+  Pulse = to_numeric(get_column(column_index[5])),
+  MAP = to_numeric(get_column(column_index[6])),
+  IHB = get_column(column_index[7]),
+  HSD = get_column(column_index[8])
+)
+readings[, `:=`(
+  IHB = fifelse(is.na(IHB) | !nzchar(trimws(IHB)), NA_character_, trimws(IHB)),
+  HSD = fifelse(is.na(HSD) | !nzchar(trimws(HSD)), NA_character_, trimws(HSD))
+)]
+readings[, hour := as.integer(format(datetime, "%H"))]
+readings[, daypart := factor(
+  fifelse(hour < 12L, "Morning", "Evening"),
+  levels = c("Morning", "Evening")
+)]
+
+target_states <- c("below target", "in target", "above target")
+sys_states <- rep(target_states, each = length(target_states))
+dia_states <- rep(target_states, times = length(target_states))
+target_status_labels <- paste(sys_states, dia_states, sep = " / ")
+target_combinations <- data.table(
+  target_status = target_status_labels,
+  `Systolic target` = rep(c("<120", "120–129", ">129"), each = 3L),
+  `Diastolic target` = rep(c("<70", "70–79", ">79"), times = 3L)
+)
+readings[, target_status := NA_character_]
+classifiable <- is.finite(readings$Sys) & is.finite(readings$Dia)
+readings[classifiable, target_status := paste(
+  fcase(Sys < 120, "below target", Sys <= 129, "in target", default = "above target"),
+  fcase(Dia < 70, "below target", Dia <= 79, "in target", default = "above target"),
+  sep = " / "
+)]
+readings[, target_status := factor(target_status, levels = target_status_labels)]
+
+parse_report_date <- function(value, name) {
+  if (is.null(value) || !length(value) || is.na(value) || !nzchar(as.character(value))) {
+    return(as.IDate(NA))
+  }
+  parsed <- as.IDate(as.character(value), format = "%Y-%m-%d")
+  if (is.na(parsed)) stop(name, " must use YYYY-MM-DD or be null.")
+  parsed
+}
+
+configured_start <- parse_report_date(params$report_start, "report_start")
+configured_end <- parse_report_date(params$report_end, "report_end")
+data_end <- max(readings$Date)
+
+last_reading_date <- as.Date(data_end)
+cutoff_year <- as.integer(format(last_reading_date, "%Y")) - 1L
+cutoff_month <- as.integer(format(last_reading_date, "%m"))
+cutoff_day <- as.integer(format(last_reading_date, "%d"))
+cutoff_month_start <- as.Date(sprintf("%04d-%02d-01", cutoff_year, cutoff_month))
+cutoff_next_month <- seq.Date(cutoff_month_start, by = "month", length.out = 2L)[2]
+one_year_cutoff <- as.IDate(
+  cutoff_month_start +
+    min(cutoff_day, as.integer(cutoff_next_month - cutoff_month_start)) - 1L
+)
+
+window_start <- if (is.na(configured_start)) {
+  one_year_cutoff + 1L
+} else {
+  max(one_year_cutoff + 1L, configured_start)
+}
+window_end <- if (is.na(configured_end)) data_end else min(data_end, configured_end)
+if (window_start > window_end) {
+  stop("The configured dates do not overlap the 12-month window ending at the last reading.")
+}
+
+window_readings <- readings[Date >= window_start & Date <= window_end]
+if (!nrow(window_readings)) {
+  stop("No readings fall inside the configured window within the last 12 months.")
+}
+
+hsd_values <- window_readings$HSD
+hsd_cases <- !is.na(hsd_values) & hsd_values == "✓"
+non_hsd_cases <- !is.na(hsd_values) & hsd_values == "!"
+unknown_hsd_cases <- !(hsd_cases | non_hsd_cases)
+at_rest_readings <- window_readings[hsd_cases]
+if (!nrow(at_rest_readings)) {
+  stop("No at-rest readings (HSD '✓') were found in the selected window.")
+}
+
+period_label <- if (is.na(configured_start) && is.na(configured_end)) {
+  "Last 12 months"
+} else {
+  "Selected window"
+}
+period_data <- setNames(list(at_rest_readings), period_label)
+patient_name <- paste(na.omit(c(meta$first_name, meta$surname)), collapse = " ")
+if (!nzchar(patient_name)) patient_name <- "Not provided"
+
+fmt_num <- function(x, digits = 1L) {
+  if (!length(x) || is.na(x)) return("—")
+  formatC(x, format = "f", digits = digits)
+}
+
+html_escape_text <- function(x) {
+  x <- gsub("&", "&amp;", as.character(x), fixed = TRUE)
+  x <- gsub("<", "&lt;", x, fixed = TRUE)
+  gsub(">", "&gt;", x, fixed = TRUE)
+}
+
+measure_stats <- function(x) {
+  values <- x[is.finite(x)]
+  q <- if (length(values)) {
+    quantile(values, c(.25, .5, .75), names = FALSE)
+  } else {
+    rep(NA_real_, 3L)
+  }
+  data.table(
+    Mean = if (length(values)) fmt_num(mean(values)) else "—",
+    Min = if (length(values)) fmt_num(min(values)) else "—",
+    Q1 = fmt_num(q[1]),
+    Median = fmt_num(q[2]),
+    Q3 = fmt_num(q[3]),
+    Max = if (length(values)) fmt_num(max(values)) else "—"
+  )
+}
+
+measure_target_range <- function(measure) {
+  switch(
+    measure,
+    Sys = c(120, 129),
+    Dia = c(70, 79),
+    NULL
+  )
+}
+
+target_value_html <- function(value, target_range, digits = 1L) {
+  if (!is.finite(value)) return("—")
+  value_text <- fmt_num(value, digits)
+  if (!is.null(target_range) &&
+      value >= target_range[1] && value <= target_range[2]) {
+    return(paste0('<span class="target-value">', value_text, "</span>"))
+  }
+  value_text
+}
+
+summary_rows <- rbindlist(lapply(names(period_data), function(period) {
+  d <- period_data[[period]]
+  rbindlist(lapply(c("Sys", "Dia", "Pulse", "MAP"), function(measure) {
+    x <- d[[measure]]
+    cbind(data.table(
+      Period = period,
+      Measure = measure,
+      `Valid readings` = sum(is.finite(x))
+    ), measure_stats(x))
+  }))
+}), use.names = TRUE, fill = TRUE)
+
+daypart_rows <- rbindlist(lapply(names(period_data), function(period) {
+  d <- period_data[[period]]
+  rbindlist(lapply(levels(readings$daypart), function(part) {
+    x <- d[daypart == part]
+    rbindlist(lapply(c("Sys", "Dia", "Pulse", "MAP"), function(measure) {
+      values <- x[[measure]]
+      cbind(data.table(
+        Period = period,
+        `Time of day` = part,
+        Measure = measure,
+        `Valid readings` = sum(is.finite(values))
+      ), measure_stats(values))
+    }))
+  }))
+}))
+
+last_three_weeks_start <- max(window_start, window_end - 20L)
+last_three_weeks_readings <- copy(
+  at_rest_readings[Date >= last_three_weeks_start & Date <= window_end]
+)
+setorder(last_three_weeks_readings, -datetime)
+last_three_weeks_label <- paste(
+  format(last_three_weeks_start, "%d %b %Y"), "to", format(window_end, "%d %b %Y")
+)
+
+total_classified <- sum(!is.na(at_rest_readings$target_status))
+target_counts <- as.integer(table(factor(
+  at_rest_readings$target_status, levels = target_status_labels
+)))
+threshold_table <- copy(target_combinations)
+threshold_table[, Count := target_counts]
+threshold_table[, Percentage := if (total_classified) {
+  paste0(vapply(target_counts, function(n) {
+    fmt_num(100 * n / total_classified)
+  }, character(1)), "%")
+} else {
+  rep("—", .N)
+}]
+total_row <- data.table(
+  `Systolic target` = "Total",
+  `Diastolic target` = "",
+  Count = nrow(at_rest_readings),
+  Percentage = if (nrow(at_rest_readings)) "100.0%" else "—"
+)
+threshold_table <- rbindlist(list(
+  threshold_table[, .(`Systolic target`, `Diastolic target`, Count, Percentage)],
+  total_row
+))
+
+hsd_summary <- data.table(
+  Period = rep(period_label, 3L),
+  Status = c("At rest (HSD = ✓)", "Not at rest (HSD = !)", "Total"),
+  Cases = c(
+    sum(hsd_cases),
+    sum(non_hsd_cases),
+    sum(hsd_cases | non_hsd_cases)
+  )
+)
+
+flag_summary <- data.table(
+  Period = period_label,
+  `IHB non-empty (at rest)` = sum(
+    !is.na(at_rest_readings$IHB) & nzchar(at_rest_readings$IHB)
+  )
+)
+
+trend_readings <- rbindlist(list(
+  at_rest_readings[, .(Date, Sys, Dia, Daypart = "All at rest")],
+  at_rest_readings[, .(Date, Sys, Dia, Daypart = as.character(daypart))]
+))
+trend_readings[, Daypart := factor(
+  Daypart, levels = c("All at rest", "Morning", "Evening")
+)]
+
+monthly <- trend_readings[, .(
+  Sys = if (any(is.finite(Sys))) mean(Sys, na.rm = TRUE) else NA_real_,
+  Dia = if (any(is.finite(Dia))) mean(Dia, na.rm = TRUE) else NA_real_
+), by = .(Daypart, Date = as.IDate(format(Date, "%Y-%m-01")))]
+monthly_long <- melt(
+  monthly, id.vars = c("Daypart", "Date"),
+  variable.name = "Measure", value.name = "Mean"
+)
+monthly_long[, Interval := "Monthly"]
+trend_long <- monthly_long
+trend_long[, Daypart := factor(
+  Daypart, levels = c("All at rest", "Morning", "Evening")
+)]
+trend_long[, Series := factor(
+  paste(Measure, Interval),
+  levels = c("Sys Monthly", "Dia Monthly"),
+  labels = c("Systolic monthly", "Diastolic monthly")
+)]
+target_bands <- data.table(
+  xmin = min(trend_readings$Date),
+  xmax = max(trend_readings$Date),
+  ymin = c(120, 70),
+  ymax = c(129, 79)
+)
+
+source_timestamp <- format(source_mtime, "%Y-%m-%d %H:%M %Z")
+display_name <- function(x) {
+  if (is.na(x) || !nzchar(x)) "Not provided" else x
+}
+report_range <- paste(
+  format(window_start, "%d %b %Y"), "to", format(window_end, "%d %b %Y")
+)
+
+render_table <- function(x, font_size = 7, escape = TRUE, table_class = NULL) {
+  table_classes <- paste(
+    c("table table-bordered table-striped table-sm", table_class),
+    collapse = " "
+  )
+  right_aligned <- c(
+    "Valid readings", "Count", "Percentage", "Mean", "Min", "Q1",
+    "Median", "Q3", "Max", "Sys", "Dia", "Pulse", "MAP"
+  )
+  alignments <- ifelse(
+    names(x) %in% right_aligned | vapply(x, is.numeric, logical(1)),
+    "r", "l"
+  )
+  knitr::kable(
+    x, format = "html", escape = escape, align = alignments,
+    table.attr = sprintf(
+      'class="%s" style="font-size: %dpt;"', table_classes, font_size
+    )
+  )
+}
+
+render_measure_table <- function(x, font_size) {
+  stat_columns <- c("Mean", "Min", "Q1", "Median", "Q3", "Max")
+  for (row in seq_len(nrow(x))) {
+    target_range <- measure_target_range(as.character(x$Measure[row]))
+    if (is.null(target_range)) next
+
+    for (column in stat_columns) {
+      value_text <- x[[column]][row]
+      if (value_text == "—") next
+      value <- as.numeric(value_text)
+      x[[column]][row] <- target_value_html(value, target_range)
+    }
+  }
+  render_table(x, font_size, escape = FALSE)
+}
+
+render_recent_readings_table <- function(x, font_size) {
+  if (!nrow(x)) return(NULL)
+  output <- x[, .(
+    Date = format(as.Date(Date), "%d %b %Y"),
+    Time = format(datetime, "%H:%M"),
+    Sys = vapply(Sys, target_value_html, character(1),
+                 target_range = measure_target_range("Sys"), digits = 0L),
+    Dia = vapply(Dia, target_value_html, character(1),
+                 target_range = measure_target_range("Dia"), digits = 0L),
+    Pulse = vapply(Pulse, target_value_html, character(1),
+                   target_range = NULL, digits = 0L),
+    MAP = vapply(MAP, target_value_html, character(1),
+                 target_range = NULL, digits = 1L),
+    IHB = html_escape_text(fifelse(is.na(IHB) | !nzchar(IHB), "—", IHB))
+  )]
+  render_table(output, font_size, escape = FALSE, table_class = "last-three-weeks-readings")
+}
+```
+
+## Report window and patient details
+
+**Patient:** `r patient_name`  
+**Date of birth:** `r display_name(meta$date_of_birth)` · **Gender:** `r display_name(meta$gender)` · **Height:** `r display_name(meta$height)`  
+**Source:** `r basename(source_file)` · modified `r source_timestamp`  
+**Included readings:** `r nrow(at_rest_readings)` at-rest readings across `r uniqueN(at_rest_readings$Date)` active days · **Covered dates:** `r report_range`  
+**Target:** Sys 120–129 mmHg and Dia 70–79 mmHg; both ranges must be met for a reading to be in target.
+
+### HSD counts
+
+HSD `✓` means at rest; HSD `!` means not at rest. Status counts cover the selected window; unknown HSD values are excluded from the total. All following analyses use only readings with HSD `✓`.
+
+`r render_table(hsd_summary, font_size = 7)`
+
+### Overall at-rest readings
+
+Blood pressure values are in mmHg; pulse is in beats per minute.
+Statistics use valid at-rest readings; missing or non-finite values are excluded.
+
+`r render_measure_table(summary_rows, font_size = 7)`
+
+### Time-of-day comparison — at-rest readings
+
+Readings from midnight through 11:59 are grouped as Morning; readings from noon through 23:59 are grouped as Evening so every reading falls into one of the two categories. Each measure has a separate row. Blood pressure and MAP are in mmHg; pulse is in beats per minute.
+
+`r render_measure_table(daypart_rows, font_size = 6)`
+
+## Longitudinal trend
+
+At-rest systolic and diastolic monthly means are shown for all readings, morning, and evening. Small dots show individual readings. Systolic and diastolic are in mmHg; no clinical thresholds or diagnosis are implied.
+
+```{r}
+#| label: trend-chart
+#| fig-width: 8.4
+#| fig-height: 3.6
+#| fig-align: center
+
+ggplot(trend_long, aes(x = Date, y = Mean, colour = Series, group = Series)) +
+  geom_rect(
+    data = target_bands,
+    aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+    inherit.aes = FALSE, fill = "#90EE90", alpha = 0.2
+  ) +
+  geom_point(
+    data = trend_readings,
+    aes(x = Date, y = Sys),
+    inherit.aes = FALSE, colour = "#0072B2", alpha = 0.35,
+    size = 0.6, na.rm = TRUE
+  ) +
+  geom_point(
+    data = trend_readings,
+    aes(x = Date, y = Dia),
+    inherit.aes = FALSE, colour = "#D55E00", alpha = 0.35,
+    size = 0.6, na.rm = TRUE
+  ) +
+  geom_line(
+    data = trend_long,
+    linewidth = 1.0, linetype = "solid", na.rm = TRUE
+  ) +
+  geom_point(
+    data = trend_long,
+    size = 1.15, na.rm = TRUE
+  ) +
+  facet_grid(. ~ Daypart) +
+  scale_colour_manual(
+    values = c(
+      "Systolic monthly" = "#0072B2",
+      "Diastolic monthly" = "#D55E00"
+    ),
+    breaks = c(
+      "Systolic monthly", "Diastolic monthly"
+    ),
+    name = NULL
+  ) +
+  scale_y_continuous(
+    breaks = scales::breaks_width(10),
+    expand = expansion(mult = 0.08)
+  ) +
+  scale_x_date(
+    date_labels = "%b\n%Y",
+    date_breaks = "2 months"
+  ) +
+  labs(x = NULL, y = "Blood pressure (mmHg)") +
+  theme_minimal(base_size = 8) +
+  theme(
+    legend.position = "top",
+    panel.grid.minor = element_blank(),
+    axis.text.x = element_text(size = 7),
+    axis.text.y = element_text(size = 7),
+    panel.spacing.y = grid::unit(0.25, "lines"),
+    plot.margin = margin(2, 4, 2, 2)
+  )
+```
+
+## Threshold distribution and export flags
+
+Each measure is classified as below, in, or above target. Systolic ranges are `<120`, `120–129`, and `>129` mmHg; diastolic ranges are `<70`, `70–79`, and `>79` mmHg. Percentages use classifiable at-rest readings as the denominator; this is a descriptive target, not a diagnosis.
+
+`r render_table(threshold_table, font_size = 6, table_class = "target-status-table")`
+
+IHB flags among at-rest readings are counts, not diagnoses:
+
+`r render_table(flag_summary, font_size = 7)`
+
+## At-rest readings from the last three weeks
+
+Readings are limited to HSD `✓` over the final three weeks of the report window (`r last_three_weeks_label`). If the selected report window is shorter, all available dates are shown. Sys and Dia values within target are highlighted in light green.
+
+`r render_recent_readings_table(last_three_weeks_readings, font_size = 6)`
